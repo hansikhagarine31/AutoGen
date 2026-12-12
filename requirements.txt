@@ -1,0 +1,6 @@
+fastapi==0.166.0
+uvicorn==0.56.0
+autogen-agentchat==0.7.5
+autogen-core==0.7.5
+autogen-ext[openai]==0.7.5
+ddgs==9.16.1
