@@ -173,5 +173,5 @@ Run the service with a single worker: the queue that serialises runs is held in 
 
 | Item | Link |
 |---|---|
-| Deployed backend URL | `https://YOUR-SERVICE.onrender.com` |
-| GitHub repository | `https://github.com/YOUR-USERNAME/YOUR-REPOSITORY` |
+| Deployed backend URL | `https://autogen-oxr7.onrender.com` |
+| GitHub repository | `https://github.com/hansikhagarine31/AutoGen` |
