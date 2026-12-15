@@ -1,6 +1,7 @@
 """AutoGen multi-agent projects backend.
 
-Five AutoGen projects (3, 4, 5, 7 and 9) exposed as POST /autogen/agentN. Model: Google Gemini via its
+Five AutoGen projects (3, 4, 5, 7 and 9) exposed as POST /autogen/agentN, an interactive
+dashboard at GET / and a health check at GET /health. Model: Google Gemini via its
 OpenAI-compatible endpoint (GEMINI_MODEL, default gemini-3.1-flash-lite).
 """
 import ast
@@ -24,7 +25,7 @@ from autogen_core.memory import ListMemory, MemoryContent, MemoryMimeType
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 # ---------- env loading (a local .env file, if present; real environment variables win) ----------
@@ -1123,6 +1124,279 @@ async def run_agent9(user_input: str) -> str:
     )
 
 
+# ---------- dashboard (GET /) ----------
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoGen Multi-Agent Projects</title>
+<style>
+  :root {
+    --bg: #f8fafc; --card: #ffffff; --accent: #0284c7; --accent2: #7c3aed;
+    --text: #1e293b; --muted: #64748b; --warn: #d97706; --ok: #059669; --err: #dc2626;
+    --ink: #1A1A1A; --charcoal: #2E2D2F; --brand: #5F7488; --brand-d: #3B4D5E;
+    --brand-l: #C5D0D9; --tint: #F6F6F7; --line: #E4E4E7;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at top left, #e0f2fe, var(--bg) 60%) fixed;
+    color: var(--text); min-height: 100vh; display: flex; justify-content: center;
+    padding: 40px 16px 80px;
+  }
+  main { width: 100%; max-width: 980px; }
+  h1 {
+    font-size: clamp(1.9rem, 5vw, 2.9rem); margin-bottom: 8px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  h2 { font-size: 1.4rem; margin: 40px 0 16px; }
+  .subtitle { color: var(--muted); margin-bottom: 28px; line-height: 1.6; }
+  .fade { opacity: 0; transform: translateY(14px); transition: opacity 0.8s ease, transform 0.8s ease; }
+  .fade.visible { opacity: 1; transform: none; }
+  .card {
+    background: var(--card); border: 1px solid #e2e8f0; border-left: 4px solid var(--accent);
+    border-radius: 12px; padding: 18px 22px; margin-bottom: 16px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  }
+  .card h3 { margin-bottom: 8px; color: var(--accent); font-size: 1.1rem; display: flex; align-items: center; }
+  .card p, .card li { line-height: 1.6; }
+  .card ul { padding-left: 20px; }
+  .card.project { border-left-color: var(--accent2); }
+  .card.project h3 { color: var(--accent2); }
+  .card.info { border-left-color: var(--ok); }
+  .card.info h3 { color: var(--ok); }
+  code, pre { font-family: var(--mono); background: #f1f5f9; border-radius: 8px; }
+  code { padding: 2px 6px; font-size: 0.9em; color: #0369a1; }
+  pre { padding: 14px 16px; margin-top: 10px; overflow-x: auto; font-size: 0.9rem; line-height: 1.5; color: #0f172a; border: 1px solid #e2e8f0; }
+  .step-num {
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    width: 28px; height: 28px; border-radius: 50%; background: var(--accent2);
+    color: #ffffff; font-weight: 700; font-size: 0.9rem; margin-right: 10px;
+  }
+  .meta { color: var(--muted); margin-bottom: 12px; }
+  .level { font-weight: 600; color: var(--text); margin-right: 8px; }
+  .row { margin-bottom: 12px; }
+  .row b, .io b, label b { display: block; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill { background: #f5f3ff; color: #5b21b6; border: 1px solid #ddd6fe; padding: 3px 10px; border-radius: 999px; font-size: 0.82rem; }
+  .io { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  .io > div { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 14px; }
+  .diagram { overflow-x: auto; margin: 4px 0 16px; padding: 8px 0; border-top: 1px solid #eef2f7; border-bottom: 1px solid #eef2f7; }
+  textarea {
+    width: 100%; font-family: var(--mono); font-size: 0.9rem; line-height: 1.5;
+    padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; resize: vertical; color: var(--text);
+  }
+  textarea:focus { outline: 2px solid #c4b5fd; border-color: var(--accent2); }
+  .actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-wrap: wrap; }
+  button {
+    background: linear-gradient(90deg, var(--accent), var(--accent2)); color: #ffffff; border: 0;
+    border-radius: 8px; padding: 9px 18px; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+  }
+  button:disabled { opacity: 0.6; cursor: progress; }
+  .status { color: var(--muted); font-size: 0.9rem; }
+  .status.error { color: var(--err); }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #ddd6fe; border-top-color: var(--accent2); border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .output { white-space: pre-wrap; word-wrap: break-word; max-height: 520px; overflow-y: auto; }
+  .output.error { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+  /* Flow diagrams (from the project reference) */
+  .fc { width: 100%; height: auto; display: block; overflow: visible; min-width: 640px; }
+  .nb-tint { fill: var(--tint); stroke: var(--line); stroke-width: 1.5; }
+  .nb-dark { fill: var(--charcoal); }
+  .nb-brand { fill: var(--brand); }
+  .nb-ghost { fill: #fff; stroke: var(--brand); stroke-width: 1.6; stroke-dasharray: 5 4; }
+  .nb-group { fill: rgba(95,116,136,.05); stroke: var(--brand-l); stroke-width: 1.4; }
+  .lb { font-size: 14.5px; font-weight: 700; fill: var(--ink); }
+  .lb-dark, .lb-brand { fill: #fff; }
+  .lb-ghost { fill: var(--brand-d); }
+  .sb { font-size: 10.5px; font-family: var(--mono); fill: var(--muted); }
+  .sb-brand { fill: #E3E9EE; }
+  .sb-dark { fill: #cfcfd2; }
+  .el { font-size: 11.5px; font-weight: 600; fill: var(--brand-d); paint-order: stroke; stroke: #fff; stroke-width: 4px; stroke-linejoin: round; }
+  .fc-l { fill: none; stroke: var(--brand); stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+  .pulse { fill: none; stroke: var(--brand-d); stroke-width: 2.4; stroke-linecap: round; stroke-dasharray: 1 22; opacity: 0; }
+  .fade .fc-n { opacity: 0; transition: opacity .5s ease; transition-delay: calc(.4s + var(--i,0)*60ms); }
+  .fade.visible .fc-n { opacity: 1; }
+  .fade.visible .pulse { opacity: .75; animation: fl 2.8s linear infinite; animation-delay: calc(2s + var(--i,0)*60ms); }
+  @keyframes fl { to { stroke-dashoffset: -23; } }
+  @media (max-width: 680px) { .io { grid-template-columns: 1fr; } }
+  @media (prefers-reduced-motion: reduce) {
+    .fade, .fade .fc-n { transition: none; opacity: 1; transform: none; }
+    .pulse { display: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1 class="fade">AutoGen Multi-Agent Projects</h1>
+  <p class="subtitle fade">This service runs five AutoGen multi-agent projects on Google Gemini. Each project below states the AutoGen concepts it demonstrates, the input it expects and the output it returns. Edit the input and select Run to call the corresponding endpoint.</p>
+
+  <div class="card info fade">
+    <h3>Request and response format</h3>
+    <p>Every project accepts a <strong>POST</strong> request with a JSON body <code>{"input": "..."}</code> and returns <code>{"output": "..."}</code>. A health check is available at <code>GET /health</code>.</p>
+    <p>Runs are processed one at a time and may take up to 90 seconds. Requests are spaced to respect the Gemini free-tier rate limits.</p>
+  </div>
+
+  <h2 class="fade">Projects</h2>
+
+  <section class="card project fade" id="agent3">
+    <h3><span class="step-num">3</span>Trip Planner with Human Feedback</h3>
+    <p class="meta"><span class="level">Beginner &middot; 3/10</span> <code>POST /autogen/agent3</code></p>
+    <div class="row"><b>AutoGen concepts</b><div class="pills"><span class="pill">UserProxyAgent (human in the loop)</span><span class="pill">RoundRobinGroupChat</span><span class="pill">Function tools</span><span class="pill">ListMemory</span><span class="pill">TextMentionTermination</span></div></div>
+    <div class="io">
+      <div><b>Expected input</b><p>A trip request stating the destination, duration, budget and interests. An optional line beginning with &#x27;Feedback:&#x27; requests one revision.</p></div>
+      <div><b>Expected output</b><p>A day-by-day itinerary based on the live weather forecast, revised once if feedback is given and then approved.</p></div>
+    </div>
+    <div class="diagram"><svg class="fc" style="max-width:1219px;margin:0 auto" viewBox="0 0 1088 394" role="img" aria-label="flow diagram"><defs><marker id="ah3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5F7488"/></marker></defs><g class="fc-n" style="--i:0"><rect class="nb-dark" x="24" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="104.0" y="209.0" text-anchor="middle">Trip request</text></g><g class="fc-n" style="--i:1"><rect class="nb-brand" x="244" y="172" width="160" height="64" rx="13"/><text class="lb lb-brand" x="324.0" y="201.0" text-anchor="middle">Planner</text><text class="sb sb-brand" x="324.0" y="219.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:2"><rect class="nb-ghost" x="244" y="60" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="324.0" y="89.0" text-anchor="middle">get_weather</text><text class="sb sb-ghost" x="324.0" y="107.0" text-anchor="middle">plain Python function</text></g><g class="fc-n" style="--i:3"><rect class="nb-ghost" x="244" y="284" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="324.0" y="313.0" text-anchor="middle">Preferences</text><text class="sb sb-ghost" x="324.0" y="331.0" text-anchor="middle">ListMemory</text></g><g class="fc-n" style="--i:4"><rect class="nb-ghost" x="464" y="172" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="544.0" y="201.0" text-anchor="middle">You</text><text class="sb sb-ghost" x="544.0" y="219.0" text-anchor="middle">UserProxyAgent</text></g><g class="fc-n" style="--i:5"><rect class="nb-ghost" x="684" y="172" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="764.0" y="201.0" text-anchor="middle">APPROVE?</text><text class="sb sb-ghost" x="764.0" y="219.0" text-anchor="middle">TextMentionTermination</text></g><g class="fc-n" style="--i:6"><rect class="nb-dark" x="904" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="984.0" y="209.0" text-anchor="middle">Final itinerary</text></g><g class="fc-n" style="--i:7"><polyline class="fc-l" points="184.0,204.0 244.0,204.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="184.0,204.0 244.0,204.0"/><text class="el" x="214.0" y="197.0" text-anchor="middle">ask</text></g><g class="fc-n" style="--i:8"><polyline class="fc-l" points="300.0,172.0 300.0,124.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="300.0,172.0 300.0,124.0"/><text class="el" x="292.0" y="152.0" text-anchor="end">call</text></g><g class="fc-n" style="--i:9"><polyline class="fc-l" points="348.0,124.0 348.0,172.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="348.0,124.0 348.0,172.0"/><text class="el" x="356.0" y="152.0" text-anchor="start">forecast</text></g><g class="fc-n" style="--i:10"><polyline class="fc-l" points="324.0,284.0 324.0,236.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="324.0,284.0 324.0,236.0"/><text class="el" x="332.0" y="264.0" text-anchor="start">recall</text></g><g class="fc-n" style="--i:11"><polyline class="fc-l" points="404.0,190.0 464.0,190.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="404.0,190.0 464.0,190.0"/><text class="el" x="434.0" y="183.0" text-anchor="middle">plan</text></g><g class="fc-n" style="--i:12"><polyline class="fc-l" points="464.0,218.0 404.0,218.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="464.0,218.0 404.0,218.0"/><text class="el" x="434.0" y="235.0" text-anchor="middle">feedback</text></g><g class="fc-n" style="--i:13"><polyline class="fc-l" points="624.0,204.0 684.0,204.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="624.0,204.0 684.0,204.0"/><text class="el" x="654.0" y="197.0" text-anchor="middle">reply</text></g><g class="fc-n" style="--i:14"><polyline class="fc-l" points="844.0,204.0 904.0,204.0" marker-end="url(#ah3)" pathLength="1"/><polyline class="pulse" points="844.0,204.0 904.0,204.0"/><text class="el" x="874.0" y="197.0" text-anchor="middle">yes</text></g></svg></div>
+    <label for="in3"><b>Input</b></label>
+    <textarea id="in3" rows="3">3 days in Lisbon in March, mid budget, loves food</textarea>
+    <div class="actions">
+      <button type="button" data-agent="3">Run project 3</button>
+      <span class="status" id="st3" role="status"></span>
+    </div>
+    <pre class="output" id="out3" hidden></pre>
+  </section>
+  <section class="card project fade" id="agent4">
+    <h3><span class="step-num">4</span>Data Analyst with Code Execution</h3>
+    <p class="meta"><span class="level">Intermediate &middot; 4/10</span> <code>POST /autogen/agent4</code></p>
+    <div class="row"><b>AutoGen concepts</b><div class="pills"><span class="pill">CodeExecutorAgent</span><span class="pill">LocalCommandLineCodeExecutor</span><span class="pill">Code-writing AssistantAgent</span><span class="pill">Error-feedback loop</span><span class="pill">RoundRobinGroupChat</span></div></div>
+    <div class="io">
+      <div><b>Expected input</b><p>A question, followed by a line containing only &#x27;CSV:&#x27;, followed by the CSV data.</p></div>
+      <div><b>Expected output</b><p>The figures computed by a Python script that was executed, with a short written summary.</p></div>
+    </div>
+    <div class="diagram"><svg class="fc" style="max-width:1219px;margin:0 auto" viewBox="0 0 1088 394" role="img" aria-label="flow diagram"><defs><marker id="ah4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5F7488"/></marker></defs><g class="fc-n" style="--i:0"><rect class="nb-dark" x="24" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="104.0" y="209.0" text-anchor="middle">Question + CSV</text></g><g class="fc-n" style="--i:1"><rect class="nb-brand" x="244" y="172" width="160" height="64" rx="13"/><text class="lb lb-brand" x="324.0" y="201.0" text-anchor="middle">Coder</text><text class="sb sb-brand" x="324.0" y="219.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:2"><rect class="nb-ghost" x="464" y="60" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="544.0" y="89.0" text-anchor="middle">csv + statistics</text><text class="sb sb-ghost" x="544.0" y="107.0" text-anchor="middle">Python standard library</text></g><g class="fc-n" style="--i:3"><rect class="nb-ghost" x="464" y="172" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="544.0" y="201.0" text-anchor="middle">Code Runner</text><text class="sb sb-ghost" x="544.0" y="219.0" text-anchor="middle">CodeExecutorAgent</text></g><g class="fc-n" style="--i:4"><rect class="nb-tint" x="684" y="172" width="160" height="64" rx="13"/><text class="lb lb-tint" x="764.0" y="201.0" text-anchor="middle">Analyst</text><text class="sb sb-tint" x="764.0" y="219.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:5"><rect class="nb-ghost" x="684" y="284" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="764.0" y="313.0" text-anchor="middle">DONE?</text><text class="sb sb-ghost" x="764.0" y="331.0" text-anchor="middle">TextMentionTermination</text></g><g class="fc-n" style="--i:6"><rect class="nb-dark" x="904" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="984.0" y="209.0" text-anchor="middle">Insights + chart</text></g><g class="fc-n" style="--i:7"><polyline class="fc-l" points="184.0,204.0 244.0,204.0" marker-end="url(#ah4)" pathLength="1"/><polyline class="pulse" points="184.0,204.0 244.0,204.0"/><text class="el" x="214.0" y="197.0" text-anchor="middle">ask</text></g><g class="fc-n" style="--i:8"><polyline class="fc-l" points="404.0,190.0 464.0,190.0" marker-end="url(#ah4)" pathLength="1"/><polyline class="pulse" points="404.0,190.0 464.0,190.0"/><text class="el" x="434.0" y="183.0" text-anchor="middle">code</text></g><g class="fc-n" style="--i:9"><polyline class="fc-l" points="464.0,218.0 404.0,218.0" marker-end="url(#ah4)" pathLength="1"/><polyline class="pulse" points="464.0,218.0 404.0,218.0"/><text class="el" x="434.0" y="235.0" text-anchor="middle">traceback</text></g><g class="fc-n" style="--i:10"><polyline class="fc-l" points="544.0,124.0 544.0,172.0" marker-end="url(#ah4)" pathLength="1"/><polyline class="pulse" points="544.0,124.0 544.0,172.0"/><text class="el" x="552.0" y="152.0" text-anchor="start">imports</text></g><g class="fc-n" style="--i:11"><polyline class="fc-l" points="624.0,204.0 684.0,204.0" marker-end="url(#ah4)" pathLength="1"/><polyline class="pulse" points="624.0,204.0 684.0,204.0"/><text class="el" x="654.0" y="197.0" text-anchor="middle">output</text></g><g class="fc-n" style="--i:12"><polyline class="fc-l" points="764.0,236.0 764.0,284.0" marker-end="url(#ah4)" pathLength="1"/><polyline class="pulse" points="764.0,236.0 764.0,284.0"/><text class="el" x="772.0" y="264.0" text-anchor="start">summary</text></g><g class="fc-n" style="--i:13"><polyline class="fc-l" points="844.0,204.0 904.0,204.0" marker-end="url(#ah4)" pathLength="1"/><polyline class="pulse" points="844.0,204.0 904.0,204.0"/><text class="el" x="874.0" y="197.0" text-anchor="middle">report</text></g></svg></div>
+    <label for="in4"><b>Input</b></label>
+    <textarea id="in4" rows="8">Which region earned the most?
+CSV:
+region,sales
+North,120
+South,250
+East,180
+West,90</textarea>
+    <div class="actions">
+      <button type="button" data-agent="4">Run project 4</button>
+      <span class="status" id="st4" role="status"></span>
+    </div>
+    <pre class="output" id="out4" hidden></pre>
+  </section>
+  <section class="card project fade" id="agent5">
+    <h3><span class="step-num">5</span>Customer Support Desk</h3>
+    <p class="meta"><span class="level">Intermediate &middot; 5/10</span> <code>POST /autogen/agent5</code></p>
+    <div class="row"><b>AutoGen concepts</b><div class="pills"><span class="pill">Swarm</span><span class="pill">Handoffs</span><span class="pill">HandoffTermination</span><span class="pill">Function tools</span><span class="pill">Human approval</span></div></div>
+    <div class="io">
+      <div><b>Expected input</b><p>A customer message about an order, a store policy or a refund. A pending refund is approved by sending &#x27;APPROVE REFUND&#x27; followed by the order number.</p></div>
+      <div><b>Expected output</b><p>A reply from the appropriate specialist. Refunds are held until approved.</p></div>
+    </div>
+    <div class="diagram"><svg class="fc" style="max-width:1219px;margin:0 auto" viewBox="0 0 1088 394" role="img" aria-label="flow diagram"><defs><marker id="ah5" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5F7488"/></marker></defs><g class="fc-n" style="--i:0"><rect class="nb-dark" x="24" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="104.0" y="209.0" text-anchor="middle">Customer message</text></g><g class="fc-n" style="--i:1"><rect class="nb-brand" x="244" y="172" width="160" height="64" rx="13"/><text class="lb lb-brand" x="324.0" y="201.0" text-anchor="middle">Triage</text><text class="sb sb-brand" x="324.0" y="219.0" text-anchor="middle">Swarm entry agent</text></g><g class="fc-n" style="--i:2"><rect class="nb-tint" x="464" y="60" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="89.0" text-anchor="middle">Orders Agent</text><text class="sb sb-tint" x="544.0" y="107.0" text-anchor="middle">lookup_order tool</text></g><g class="fc-n" style="--i:3"><rect class="nb-tint" x="464" y="172" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="201.0" text-anchor="middle">FAQ Agent</text><text class="sb sb-tint" x="544.0" y="219.0" text-anchor="middle">memory lookup</text></g><g class="fc-n" style="--i:4"><rect class="nb-tint" x="464" y="284" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="313.0" text-anchor="middle">Refund Agent</text><text class="sb sb-tint" x="544.0" y="331.0" text-anchor="middle">issue_refund tool</text></g><g class="fc-n" style="--i:5"><rect class="nb-ghost" x="684" y="60" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="764.0" y="89.0" text-anchor="middle">orders</text><text class="sb sb-ghost" x="764.0" y="107.0" text-anchor="middle">Python dict</text></g><g class="fc-n" style="--i:6"><rect class="nb-ghost" x="684" y="172" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="764.0" y="201.0" text-anchor="middle">FAQ text</text><text class="sb sb-ghost" x="764.0" y="219.0" text-anchor="middle">ListMemory</text></g><g class="fc-n" style="--i:7"><rect class="nb-ghost" x="684" y="284" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="764.0" y="313.0" text-anchor="middle">You approve</text><text class="sb sb-ghost" x="764.0" y="331.0" text-anchor="middle">HandoffTermination</text></g><g class="fc-n" style="--i:8"><rect class="nb-dark" x="904" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="984.0" y="209.0" text-anchor="middle">Resolved</text></g><g class="fc-n" style="--i:9"><polyline class="fc-l" points="184.0,204.0 244.0,204.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="184.0,204.0 244.0,204.0"/><text class="el" x="214.0" y="197.0" text-anchor="middle">ticket</text></g><g class="fc-n" style="--i:10"><polyline class="fc-l" points="404.0,204.0 434.0,204.0 434.0,92.0 464.0,92.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 434.0,204.0 434.0,92.0 464.0,92.0"/></g><g class="fc-n" style="--i:11"><polyline class="fc-l" points="404.0,204.0 464.0,204.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 464.0,204.0"/></g><g class="fc-n" style="--i:12"><polyline class="fc-l" points="404.0,204.0 434.0,204.0 434.0,316.0 464.0,316.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 434.0,204.0 434.0,316.0 464.0,316.0"/></g><g class="fc-n" style="--i:13"><polyline class="fc-l" points="624.0,92.0 684.0,92.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="624.0,92.0 684.0,92.0"/><text class="el" x="654.0" y="85.0" text-anchor="middle">query</text></g><g class="fc-n" style="--i:14"><polyline class="fc-l" points="624.0,204.0 684.0,204.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="624.0,204.0 684.0,204.0"/><text class="el" x="654.0" y="197.0" text-anchor="middle">recall</text></g><g class="fc-n" style="--i:15"><polyline class="fc-l" points="624.0,316.0 684.0,316.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="624.0,316.0 684.0,316.0"/><text class="el" x="654.0" y="309.0" text-anchor="middle">handoff</text></g><g class="fc-n" style="--i:16"><polyline class="fc-l" points="844.0,92.0 984.0,92.0 984.0,172.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="844.0,92.0 984.0,92.0 984.0,172.0"/><text class="el" x="914.0" y="85.0" text-anchor="middle">answer</text></g><g class="fc-n" style="--i:17"><polyline class="fc-l" points="844.0,204.0 904.0,204.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="844.0,204.0 904.0,204.0"/><text class="el" x="874.0" y="197.0" text-anchor="middle">answer</text></g><g class="fc-n" style="--i:18"><polyline class="fc-l" points="844.0,316.0 984.0,316.0 984.0,236.0" marker-end="url(#ah5)" pathLength="1"/><polyline class="pulse" points="844.0,316.0 984.0,316.0 984.0,236.0"/><text class="el" x="914.0" y="309.0" text-anchor="middle">approved</text></g></svg></div>
+    <label for="in5"><b>Input</b></label>
+    <textarea id="in5" rows="3">Where is order A-1042?</textarea>
+    <div class="actions">
+      <button type="button" data-agent="5">Run project 5</button>
+      <span class="status" id="st5" role="status"></span>
+    </div>
+    <pre class="output" id="out5" hidden></pre>
+  </section>
+  <section class="card project fade" id="agent7">
+    <h3><span class="step-num">7</span>Content Studio</h3>
+    <p class="meta"><span class="level">Advanced &middot; 7/10</span> <code>POST /autogen/agent7</code></p>
+    <div class="row"><b>AutoGen concepts</b><div class="pills"><span class="pill">GraphFlow and DiGraphBuilder</span><span class="pill">Parallel fan-out and fan-in</span><span class="pill">Conditional edges</span><span class="pill">MessageFilterAgent</span><span class="pill">ListMemory</span><span class="pill">UserProxyAgent</span></div></div>
+    <div class="io">
+      <div><b>Expected input</b><p>A campaign brief stating the product, the audience and the tone of voice. An optional line beginning with &#x27;Feedback:&#x27; requests one revision.</p></div>
+      <div><b>Expected output</b><p>A content pack containing blog copy, an SEO title with keywords, and social media posts.</p></div>
+    </div>
+    <div class="diagram"><svg class="fc" style="max-width:1219px;margin:0 auto" viewBox="0 0 1088 394" role="img" aria-label="flow diagram"><defs><marker id="ah7" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5F7488"/></marker></defs><g class="fc-n" style="--i:0"><rect class="nb-dark" x="24" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="104.0" y="209.0" text-anchor="middle">Campaign brief</text></g><g class="fc-n" style="--i:1"><rect class="nb-brand" x="244" y="172" width="160" height="64" rx="13"/><text class="lb lb-brand" x="324.0" y="201.0" text-anchor="middle">Researcher</text><text class="sb sb-brand" x="324.0" y="219.0" text-anchor="middle">tool: web_search</text></g><g class="fc-n" style="--i:2"><rect class="nb-ghost" x="244" y="60" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="324.0" y="89.0" text-anchor="middle">Brand voice</text><text class="sb sb-ghost" x="324.0" y="107.0" text-anchor="middle">ListMemory</text></g><g class="fc-n" style="--i:3"><rect class="nb-ghost" x="244" y="284" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="324.0" y="313.0" text-anchor="middle">web_search</text><text class="sb sb-ghost" x="324.0" y="331.0" text-anchor="middle">DuckDuckGo · free</text></g><g class="fc-n" style="--i:4"><rect class="nb-tint" x="464" y="60" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="89.0" text-anchor="middle">Copywriter</text><text class="sb sb-tint" x="544.0" y="107.0" text-anchor="middle">MessageFilterAgent</text></g><g class="fc-n" style="--i:5"><rect class="nb-tint" x="464" y="172" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="201.0" text-anchor="middle">SEO Strategist</text><text class="sb sb-tint" x="544.0" y="219.0" text-anchor="middle">MessageFilterAgent</text></g><g class="fc-n" style="--i:6"><rect class="nb-tint" x="464" y="284" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="313.0" text-anchor="middle">Social Writer</text><text class="sb sb-tint" x="544.0" y="331.0" text-anchor="middle">MessageFilterAgent</text></g><g class="fc-n" style="--i:7"><rect class="nb-tint" x="684" y="172" width="160" height="64" rx="13"/><text class="lb lb-tint" x="764.0" y="201.0" text-anchor="middle">Editor</text><text class="sb sb-tint" x="764.0" y="219.0" text-anchor="middle">fan-in: waits for all</text></g><g class="fc-n" style="--i:8"><rect class="nb-ghost" x="904" y="172" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="984.0" y="201.0" text-anchor="middle">You approve</text><text class="sb sb-ghost" x="984.0" y="219.0" text-anchor="middle">UserProxyAgent</text></g><g class="fc-n" style="--i:9"><rect class="nb-dark" x="904" y="284" width="160" height="64" rx="13"/><text class="lb lb-dark" x="984.0" y="321.0" text-anchor="middle">Content pack</text></g><g class="fc-n" style="--i:10"><polyline class="fc-l" points="184.0,204.0 244.0,204.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="184.0,204.0 244.0,204.0"/><text class="el" x="214.0" y="197.0" text-anchor="middle">brief</text></g><g class="fc-n" style="--i:11"><polyline class="fc-l" points="300.0,124.0 300.0,172.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="300.0,124.0 300.0,172.0"/><text class="el" x="292.0" y="152.0" text-anchor="end">tone</text></g><g class="fc-n" style="--i:12"><polyline class="fc-l" points="300.0,236.0 300.0,284.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="300.0,236.0 300.0,284.0"/><text class="el" x="292.0" y="264.0" text-anchor="end">call</text></g><g class="fc-n" style="--i:13"><polyline class="fc-l" points="348.0,284.0 348.0,236.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="348.0,284.0 348.0,236.0"/><text class="el" x="356.0" y="264.0" text-anchor="start">facts</text></g><g class="fc-n" style="--i:14"><polyline class="fc-l" points="404.0,204.0 434.0,204.0 434.0,92.0 464.0,92.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 434.0,204.0 434.0,92.0 464.0,92.0"/></g><g class="fc-n" style="--i:15"><polyline class="fc-l" points="404.0,204.0 464.0,204.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 464.0,204.0"/></g><g class="fc-n" style="--i:16"><polyline class="fc-l" points="404.0,204.0 434.0,204.0 434.0,316.0 464.0,316.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 434.0,204.0 434.0,316.0 464.0,316.0"/></g><g class="fc-n" style="--i:17"><polyline class="fc-l" points="624.0,92.0 654.0,92.0 654.0,204.0 684.0,204.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="624.0,92.0 654.0,92.0 654.0,204.0 684.0,204.0"/></g><g class="fc-n" style="--i:18"><polyline class="fc-l" points="624.0,204.0 684.0,204.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="624.0,204.0 684.0,204.0"/></g><g class="fc-n" style="--i:19"><polyline class="fc-l" points="624.0,316.0 654.0,316.0 654.0,204.0 684.0,204.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="624.0,316.0 654.0,316.0 654.0,204.0 684.0,204.0"/></g><g class="fc-n" style="--i:20"><polyline class="fc-l" points="844.0,190.0 904.0,190.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="844.0,190.0 904.0,190.0"/><text class="el" x="874.0" y="183.0" text-anchor="middle">review</text></g><g class="fc-n" style="--i:21"><polyline class="fc-l" points="904.0,218.0 844.0,218.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="904.0,218.0 844.0,218.0"/><text class="el" x="874.0" y="235.0" text-anchor="middle">revise</text></g><g class="fc-n" style="--i:22"><polyline class="fc-l" points="794.0,172.0 794.0,146.0 354.0,146.0 354.0,172.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="794.0,172.0 794.0,146.0 354.0,146.0 354.0,172.0"/><text class="el" x="574.0" y="139.0" text-anchor="middle">condition: facts missing</text></g><g class="fc-n" style="--i:23"><polyline class="fc-l" points="984.0,236.0 984.0,284.0" marker-end="url(#ah7)" pathLength="1"/><polyline class="pulse" points="984.0,236.0 984.0,284.0"/><text class="el" x="992.0" y="264.0" text-anchor="start">approve</text></g></svg></div>
+    <label for="in7"><b>Input</b></label>
+    <textarea id="in7" rows="3">Product: a reusable insulated water bottle. Audience: university students. Tone: practical and friendly.</textarea>
+    <div class="actions">
+      <button type="button" data-agent="7">Run project 7</button>
+      <span class="status" id="st7" role="status"></span>
+    </div>
+    <pre class="output" id="out7" hidden></pre>
+  </section>
+  <section class="card project fade" id="agent9">
+    <h3><span class="step-num">9</span>Feature Factory</h3>
+    <p class="meta"><span class="level">Expert &middot; 9/10</span> <code>POST /autogen/agent9</code></p>
+    <div class="row"><b>AutoGen concepts</b><div class="pills"><span class="pill">GraphFlow with conditional edges</span><span class="pill">Loops in a graph</span><span class="pill">CodeExecutorAgent</span><span class="pill">save_state</span><span class="pill">Function tools</span><span class="pill">UserProxyAgent</span></div></div>
+    <div class="io">
+      <div><b>Expected input</b><p>A feature request in plain English.</p></div>
+      <div><b>Expected output</b><p>Tested and reviewed Python code with its tests and documentation, and the location of the saved team state.</p></div>
+    </div>
+    <div class="diagram"><svg class="fc" style="max-width:1465px;margin:0 auto" viewBox="0 0 1308 394" role="img" aria-label="flow diagram"><defs><marker id="ah9" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5F7488"/></marker></defs><g class="fc-n" style="--i:0"><rect class="nb-dark" x="24" y="172" width="160" height="64" rx="13"/><text class="lb lb-dark" x="104.0" y="209.0" text-anchor="middle">Feature request</text></g><g class="fc-n" style="--i:1"><rect class="nb-brand" x="244" y="172" width="160" height="64" rx="13"/><text class="lb lb-brand" x="324.0" y="201.0" text-anchor="middle">Planner</text><text class="sb sb-brand" x="324.0" y="219.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:2"><rect class="nb-tint" x="464" y="60" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="89.0" text-anchor="middle">Test Writer</text><text class="sb sb-tint" x="544.0" y="107.0" text-anchor="middle">writes asserts first</text></g><g class="fc-n" style="--i:3"><rect class="nb-tint" x="464" y="172" width="160" height="64" rx="13"/><text class="lb lb-tint" x="544.0" y="201.0" text-anchor="middle">Coder</text><text class="sb sb-tint" x="544.0" y="219.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:4"><rect class="nb-ghost" x="684" y="172" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="764.0" y="201.0" text-anchor="middle">Test Runner</text><text class="sb sb-ghost" x="764.0" y="219.0" text-anchor="middle">plain asserts · local</text></g><g class="fc-n" style="--i:5"><rect class="nb-tint" x="904" y="172" width="160" height="64" rx="13"/><text class="lb lb-tint" x="984.0" y="201.0" text-anchor="middle">Security Reviewer</text><text class="sb sb-tint" x="984.0" y="219.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:6"><rect class="nb-tint" x="1124" y="172" width="160" height="64" rx="13"/><text class="lb lb-tint" x="1204.0" y="201.0" text-anchor="middle">Reviewer</text><text class="sb sb-tint" x="1204.0" y="219.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:7"><rect class="nb-ghost" x="244" y="284" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="324.0" y="313.0" text-anchor="middle">State store</text><text class="sb sb-ghost" x="324.0" y="331.0" text-anchor="middle">save_state / load_state</text></g><g class="fc-n" style="--i:8"><rect class="nb-tint" x="1124" y="284" width="160" height="64" rx="13"/><text class="lb lb-tint" x="1204.0" y="313.0" text-anchor="middle">Doc Writer</text><text class="sb sb-tint" x="1204.0" y="331.0" text-anchor="middle">AssistantAgent</text></g><g class="fc-n" style="--i:9"><rect class="nb-ghost" x="904" y="284" width="160" height="64" rx="13"/><text class="lb lb-ghost" x="984.0" y="313.0" text-anchor="middle">You: final OK</text><text class="sb sb-ghost" x="984.0" y="331.0" text-anchor="middle">UserProxyAgent</text></g><g class="fc-n" style="--i:10"><rect class="nb-dark" x="684" y="284" width="160" height="64" rx="13"/><text class="lb lb-dark" x="764.0" y="321.0" text-anchor="middle">Merged PR</text></g><g class="fc-n" style="--i:11"><polyline class="fc-l" points="184.0,204.0 244.0,204.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="184.0,204.0 244.0,204.0"/><text class="el" x="214.0" y="197.0" text-anchor="middle">spec</text></g><g class="fc-n" style="--i:12"><polyline class="fc-l" points="404.0,204.0 434.0,204.0 434.0,92.0 464.0,92.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 434.0,204.0 434.0,92.0 464.0,92.0"/></g><g class="fc-n" style="--i:13"><polyline class="fc-l" points="544.0,124.0 544.0,172.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="544.0,124.0 544.0,172.0"/><text class="el" x="536.0" y="152.0" text-anchor="end">tests</text></g><g class="fc-n" style="--i:14"><polyline class="fc-l" points="404.0,204.0 464.0,204.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="404.0,204.0 464.0,204.0"/><text class="el" x="434.0" y="197.0" text-anchor="middle">plan</text></g><g class="fc-n" style="--i:15"><polyline class="fc-l" points="624.0,190.0 684.0,190.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="624.0,190.0 684.0,190.0"/><text class="el" x="654.0" y="183.0" text-anchor="middle">code</text></g><g class="fc-n" style="--i:16"><polyline class="fc-l" points="684.0,218.0 624.0,218.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="684.0,218.0 624.0,218.0"/><text class="el" x="654.0" y="235.0" text-anchor="middle">if fail</text></g><g class="fc-n" style="--i:17"><polyline class="fc-l" points="844.0,204.0 904.0,204.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="844.0,204.0 904.0,204.0"/><text class="el" x="874.0" y="197.0" text-anchor="middle">if pass</text></g><g class="fc-n" style="--i:18"><polyline class="fc-l" points="984.0,236.0 984.0,262.0 544.0,262.0 544.0,236.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="984.0,236.0 984.0,262.0 544.0,262.0 544.0,236.0"/><text class="el" x="764.0" y="255.0" text-anchor="middle">if vulnerable</text></g><g class="fc-n" style="--i:19"><polyline class="fc-l" points="1064.0,204.0 1124.0,204.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="1064.0,204.0 1124.0,204.0"/><text class="el" x="1094.0" y="197.0" text-anchor="middle">clean</text></g><g class="fc-n" style="--i:20"><polyline class="fc-l" points="1234.0,172.0 1234.0,146.0 574.0,146.0 574.0,172.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="1234.0,172.0 1234.0,146.0 574.0,146.0 574.0,172.0"/><text class="el" x="904.0" y="139.0" text-anchor="middle">if changes needed</text></g><g class="fc-n" style="--i:21"><polyline class="fc-l" points="1204.0,236.0 1204.0,284.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="1204.0,236.0 1204.0,284.0"/><text class="el" x="1212.0" y="264.0" text-anchor="start">if approved</text></g><g class="fc-n" style="--i:22"><polyline class="fc-l" points="1124.0,316.0 1064.0,316.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="1124.0,316.0 1064.0,316.0"/><text class="el" x="1094.0" y="309.0" text-anchor="middle">docs</text></g><g class="fc-n" style="--i:23"><polyline class="fc-l" points="904.0,316.0 844.0,316.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="904.0,316.0 844.0,316.0"/><text class="el" x="874.0" y="309.0" text-anchor="middle">merge</text></g><g class="fc-n" style="--i:24"><polyline class="fc-l" points="324.0,284.0 324.0,236.0" marker-end="url(#ah9)" pathLength="1"/><polyline class="pulse" points="324.0,284.0 324.0,236.0"/><text class="el" x="332.0" y="264.0" text-anchor="start">load_state</text></g></svg></div>
+    <label for="in9"><b>Input</b></label>
+    <textarea id="in9" rows="3">Add a function that validates email addresses.</textarea>
+    <div class="actions">
+      <button type="button" data-agent="9">Run project 9</button>
+      <span class="status" id="st9" role="status"></span>
+    </div>
+    <pre class="output" id="out9" hidden></pre>
+  </section>
+</main>
+
+<script>
+  const items = document.querySelectorAll('.fade');
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach((e) => {
+      if (e.isIntersecting) { e.target.classList.add('visible'); io.unobserve(e.target); }
+    });
+  }, { threshold: 0.08 });
+  items.forEach((el) => io.observe(el));
+
+  async function runAgent(button) {
+    const n = button.dataset.agent;
+    const input = document.getElementById('in' + n).value;
+    const status = document.getElementById('st' + n);
+    const out = document.getElementById('out' + n);
+    if (!input.trim()) {
+      status.className = 'status error';
+      status.textContent = 'Please enter an input before running the project.';
+      return;
+    }
+    button.disabled = true;
+    status.className = 'status';
+    status.innerHTML = '<span class="spinner"></span>Running. This may take up to 90 seconds.';
+    out.hidden = true;
+    out.className = 'output';
+    const started = Date.now();
+    try {
+      const res = await fetch('autogen/agent' + n, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: input })
+      });
+      let data = null;
+      try { data = await res.json(); } catch (err) { data = null; }
+      const text = data && typeof data.output === 'string' ? data.output : 'The server returned an unexpected response (HTTP ' + res.status + ').';
+      out.textContent = text;
+      out.hidden = false;
+      const secs = ((Date.now() - started) / 1000).toFixed(1);
+      if (res.ok) {
+        status.textContent = 'Completed in ' + secs + ' seconds.';
+      } else {
+        out.classList.add('error');
+        status.className = 'status error';
+        status.textContent = 'The request failed (HTTP ' + res.status + ').';
+      }
+    } catch (err) {
+      out.textContent = 'The server could not be reached. Please check the connection and try again.';
+      out.classList.add('error');
+      out.hidden = false;
+      status.className = 'status error';
+      status.textContent = 'Network error.';
+    } finally {
+      button.disabled = false;
+    }
+  }
+  document.querySelectorAll('button[data-agent]').forEach((b) => b.addEventListener('click', () => runAgent(b)));
+</script>
+</body>
+</html>
+"""
+
+
 # ---------- app ----------
 app = FastAPI(
     title="AutoGen Multi-Agent Projects Backend",
@@ -1156,9 +1430,14 @@ async def unexpected_error(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"output": "An unexpected error occurred. Please try again."})
 
 
-@app.get("/")
+@app.get("/", response_class=HTMLResponse)
+async def dashboard():
+    return HTMLResponse(DASHBOARD_HTML)
+
+
+@app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "model": GEMINI_MODEL}
 
 
 def _needs_model(text: str) -> bool:
@@ -1192,3 +1471,8 @@ async def agent7(req: AgentRequest):
 async def agent9(req: AgentRequest):
     return await run_team(lambda: run_agent9(req.input), use_lock=_needs_model(req.input))
 
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
