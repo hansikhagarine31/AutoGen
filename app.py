@@ -1,4 +1,8 @@
-"""AutoGen demo backend: five projects exposed as POST /autogen/agentN."""
+"""AutoGen multi-agent projects backend.
+
+Five AutoGen projects (3, 4, 5, 7 and 9) exposed as POST /autogen/agentN. Model: Google Gemini via its
+OpenAI-compatible endpoint (GEMINI_MODEL, default gemini-3.1-flash-lite).
+"""
 import ast
 import asyncio
 import json
@@ -23,25 +27,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-# ---------- env loading (python-dotenv if present, else a tiny .env reader) ----------
+# ---------- env loading (a local .env file, if present; real environment variables win) ----------
 _ENV_FILE = Path(__file__).parent / ".env"
-try:
-    from dotenv import load_dotenv
-
-    load_dotenv(_ENV_FILE)
-except ImportError:
-    if _ENV_FILE.exists():
-        for line in _ENV_FILE.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+if _ENV_FILE.exists():
+    for line in _ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 RUN_TIMEOUT_SECONDS = 90
 QUEUE_WAIT_SECONDS = 100  # how long a request may wait for its turn before we say "busy"
 MODEL_CALL_TIMEOUT_SECONDS = 40
 MAX_INPUT_CHARS = 60_000
+DEFAULT_MODEL = "gemini-3.1-flash-lite"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
+MIN_CALL_GAP_SECONDS = 4.0  # minimum spacing between Gemini calls (free-tier requests per minute)
+RATE_LIMIT_RETRIES = 3  # retries after an HTTP 429, with exponential backoff
+RATE_LIMIT_BACKOFF_SECONDS = 5.0  # first wait; doubles on each retry
+RATE_LIMIT_MAX_WAIT_SECONDS = 30.0
 
 # Take the API key out of the process environment. Code that the agents execute runs in a
 # child process that inherits os.environ, so a key left there could be printed back to a caller.
@@ -53,22 +58,92 @@ _run_lock = asyncio.Semaphore(1)
 
 
 class ConfigError(RuntimeError):
-    """The server itself is not set up (missing key or model name)."""
+    """The server itself is not set up (missing API key)."""
+
+
+def redact(text: str) -> str:
+    """Remove the API key from any text before it is logged."""
+    return text.replace(GEMINI_API_KEY, "[redacted]") if GEMINI_API_KEY else text
+
+
+def log_error(where: str, exc: Exception) -> None:
+    print(f"[{where}] {type(exc).__name__}: {redact(str(exc))[:300]}")
+
+
+_call_gap_lock = asyncio.Lock()
+_last_call_at = 0.0
+
+
+async def _wait_for_call_slot() -> None:
+    """Keep at least MIN_CALL_GAP_SECONDS between the starts of consecutive model calls."""
+    global _last_call_at
+    async with _call_gap_lock:
+        wait = _last_call_at + MIN_CALL_GAP_SECONDS - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_call_at = time.monotonic()
+
+
+def _is_rate_limited(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) == 429 or type(exc).__name__ == "RateLimitError"
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """HTTP 429 (rate limit) or 503 (model temporarily overloaded)."""
+    return _is_rate_limited(exc) or getattr(exc, "status_code", None) == 503
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    try:
+        return float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        return None
+
+
+# Gemini 3 models reject a request whose tool-call history lacks the thought signature returned
+# with each function call. AutoGen does not carry that field, so it is recorded from responses
+# and attached again to the matching tool calls in later requests.
+_SIGNATURE_FALLBACK = "skip_thought_signature_validator"
+
+
+def _keep_thought_signatures(client) -> None:
+    completions = client._client.chat.completions
+    real_sdk_create = completions.create
+    signatures: dict[str, str] = {}
+
+    async def create_with_signatures(*args, **kwargs):
+        for msg in kwargs.get("messages") or []:
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                for call in msg.get("tool_calls") or []:
+                    if isinstance(call, dict) and "extra_content" not in call:
+                        sig = signatures.get(call.get("id"), _SIGNATURE_FALLBACK)
+                        call["extra_content"] = {"google": {"thought_signature": sig}}
+        response = await real_sdk_create(*args, **kwargs)
+        for choice in getattr(response, "choices", None) or []:
+            for call in getattr(choice.message, "tool_calls", None) or []:
+                extra = (getattr(call, "model_extra", None) or {}).get("extra_content") or {}
+                sig = (extra.get("google") or {}).get("thought_signature")
+                if sig and call.id:
+                    signatures[call.id] = sig
+        return response
+
+    completions.create = create_with_signatures
 
 
 def make_model_client():
     """Build the Gemini client (OpenAI-compatible endpoint)."""
     from autogen_ext.models.openai import OpenAIChatCompletionClient
 
-    model = os.environ.get("GEMINI_MODEL")
-    if not GEMINI_API_KEY or not model:
-        raise ConfigError("GEMINI_API_KEY and GEMINI_MODEL must be set.")
+    if not GEMINI_API_KEY:
+        raise ConfigError("GEMINI_API_KEY must be set.")
     client = OpenAIChatCompletionClient(
-        model=model,
+        model=GEMINI_MODEL,
         api_key=GEMINI_API_KEY,
         base_url=GEMINI_BASE_URL,
         timeout=MODEL_CALL_TIMEOUT_SECONDS,
-        max_retries=1,  # the SDK default of 2 retries would triple quota use on errors
+        max_retries=0,  # retries are handled below, only for HTTP 429 and 503, with backoff
         model_info={
             "vision": False,
             "function_calling": True,
@@ -78,6 +153,25 @@ def make_model_client():
             "multiple_system_messages": True,  # ListMemory adds a second system message
         },
     )
+    _keep_thought_signatures(client)
+    real_create = client.create
+
+    async def create_with_backoff(*args, **kwargs):
+        # Every call waits for its slot; a 429 or 503 is retried with exponential backoff.
+        delay = RATE_LIMIT_BACKOFF_SECONDS
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            await _wait_for_call_slot()
+            try:
+                return await real_create(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                if not _is_retryable(exc) or attempt == RATE_LIMIT_RETRIES:
+                    raise
+                wait = min(_retry_after_seconds(exc) or delay, RATE_LIMIT_MAX_WAIT_SECONDS)
+                print(f"[gemini] HTTP {getattr(exc, 'status_code', '?')}; retrying in {wait:.0f} s")
+                await asyncio.sleep(wait)
+                delay *= 2
+
+    client.create = create_with_backoff
     real_close = client.close
 
     async def close_quietly():
@@ -106,12 +200,12 @@ def friendly_error(exc: Exception) -> str:
     """Turn an exception into a message that tells the visitor what to do next."""
     text = f"{type(exc).__name__}: {exc}"
     if isinstance(exc, ConfigError):
-        return "This demo server is not configured with a Gemini API key and model yet."
-    if "RateLimitError" in text or "429" in text:
-        return "The free Gemini quota is used up for now. Please try again later."
+        return "The server has not been configured with a Gemini API key."
+    if _is_rate_limited(exc) or "RateLimitError" in text or "429" in text:
+        return "The Gemini rate limit has been reached. Please try again in a few minutes."
     if any(s in text for s in ("InternalServerError", "APITimeoutError", "APIConnectionError", "503", "Timeout")):
-        return "Gemini is busy or slow right now. Please try again in a minute."
-    return "Sorry, something went wrong while the agents were working. Please try again in a moment."
+        return "The Gemini service is currently unavailable or slow to respond. Please try again shortly."
+    return "An error occurred while the agents were working. Please try again shortly."
 
 
 async def run_team(runner, use_lock: bool = True) -> dict:
@@ -125,14 +219,14 @@ async def run_team(runner, use_lock: bool = True) -> dict:
         try:
             await asyncio.wait_for(_run_lock.acquire(), timeout=QUEUE_WAIT_SECONDS)
         except asyncio.TimeoutError:
-            return {"output": "The demo is busy with other requests. Please try again in a minute."}
+            return {"output": "The server is processing other requests. Please try again shortly."}
     try:
         text = await asyncio.wait_for(runner(), timeout=RUN_TIMEOUT_SECONDS)
         return {"output": text}
     except asyncio.TimeoutError:
-        return {"output": "That took longer than 90 seconds, so I stopped it. Please try a simpler request."}
+        return {"output": f"The run was stopped after {RUN_TIMEOUT_SECONDS} seconds. Please try a shorter request."}
     except Exception as exc:  # noqa: BLE001 - friendly message for any failure
-        print(f"[run_team] {type(exc).__name__}: {exc}")
+        log_error("run_team", exc)
         return {"output": friendly_error(exc)}
     finally:
         if use_lock:
@@ -202,7 +296,7 @@ def traveller_preferences(request: str) -> list[str]:
 async def run_agent3(user_input: str) -> str:
     request, feedback = split_feedback(user_input)
     if not request:
-        return "Please describe your trip, e.g. '3 days in Lisbon in March, mid budget, loves food'."
+        return "Please describe the trip, for example: 3 days in Lisbon in March, mid budget, loves food."
 
     memory = ListMemory(name="traveller_preferences")
     for pref in traveller_preferences(request) or [f"Request: {request}"]:
@@ -371,11 +465,11 @@ async def run_agent4(user_input: str) -> str:
     question, csv_text = split_question_and_csv(user_input)
     if not question or not csv_text:
         return (
-            "Please send a question, then a line containing only 'CSV:', then your CSV data. Example:\n"
+            "Please send a question, then a line containing only 'CSV:', then the CSV data. For example:\n"
             "Which region earned the most?\nCSV:\nregion,sales\nNorth,100\nSouth,250"
         )
     if len(csv_text) > MAX_CSV_CHARS:
-        return f"That CSV is too large for this demo (limit {MAX_CSV_CHARS:,} characters)."
+        return f"The CSV data exceeds the limit of {MAX_CSV_CHARS:,} characters."
 
     preview = "\n".join(csv_text.splitlines()[:4])
     client = make_model_client()
@@ -430,7 +524,7 @@ async def run_agent4(user_input: str) -> str:
             return strip_done(msg.content)
     last_run = last_message_text(result, source="executor")
     return (
-        "I could not finish the analysis within the message limit. Last program output:\n"
+        "The analysis could not be completed within the message limit. Last program output:\n"
         + last_run[-800:]
     )
 
@@ -475,7 +569,7 @@ def issue_refund(order_id: str) -> str:
 async def run_agent5(user_input: str) -> str:
     text = user_input.strip()
     if not text:
-        return "Hi! Ask me about an order (for example: Where is order A-1042?), our policies, or request a refund."
+        return "Please ask about an order (for example: Where is order A-1042?), a store policy or a refund."
 
     # Approval path: no model needed, just issue the refund.
     if re.match(r"APPROVE\s+REFUND\b", text, re.IGNORECASE):
@@ -565,7 +659,7 @@ async def run_agent5(user_input: str) -> str:
                 f"Refund of ${ORDERS[oid]['total']:.2f} for order {oid} is pending approval. "
                 f"Send: APPROVE REFUND {oid}"
             )
-        return "A refund needs staff approval, but I could not find a valid order id. Please send your order id."
+        return "A refund requires staff approval, but no valid order number was found. Please provide the order number."
     return support_reply(result)
 
 
@@ -588,7 +682,7 @@ def support_reply(result) -> str:
         content = getattr(msg, "content", None)
         if type(msg).__name__ in ("TextMessage", "ToolCallSummaryMessage") and isinstance(content, str) and content.strip():
             return content
-    return "Sorry, I could not work out an answer. Could you rephrase your question?"
+    return "No answer could be determined. Please rephrase the question."
 
 
 # ---------- agent7: Content Studio (GraphFlow) ----------
@@ -783,7 +877,7 @@ def content_pack(result) -> str:
         text = last_message_text(result, source=source)
         if "without producing" not in text:
             parts.append(f"## {title}\n{text}")
-    return "\n\n".join(parts) or "Sorry, I could not put the content pack together. Please try again."
+    return "\n\n".join(parts) or "The content pack could not be assembled. Please try again."
 
 
 # ---------- agent9: Feature Factory (GraphFlow) ----------
@@ -873,7 +967,7 @@ async def run_agent9(user_input: str) -> str:
 
     request = user_input.strip()
     if not request:
-        return "Please describe a feature, e.g. 'Add a function that validates email addresses.'"
+        return "Please describe a feature, for example: Add a function that validates email addresses."
 
     # Kept on disk (not deleted) so the state-file path in the answer stays valid.
     prune_old_workdirs()
@@ -1030,7 +1124,11 @@ async def run_agent9(user_input: str) -> str:
 
 
 # ---------- app ----------
-app = FastAPI(title="AutoGen demo backend")
+app = FastAPI(
+    title="AutoGen Multi-Agent Projects Backend",
+    description="Five AutoGen multi-agent projects served over POST /autogen/agentN.",
+    version="1.0.0",
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1048,14 +1146,14 @@ async def bad_request(request: Request, exc: RequestValidationError):
     # Keep the {"output": ...} shape even for malformed requests.
     return JSONResponse(
         status_code=422,
-        content={"output": f'Please send JSON like {{"input": "your text"}} (text only, up to {MAX_INPUT_CHARS:,} characters).'},
+        content={"output": f'Please send JSON in the form {{"input": "your text"}} (text only, up to {MAX_INPUT_CHARS:,} characters).'},
     )
 
 
 @app.exception_handler(Exception)
 async def unexpected_error(request: Request, exc: Exception):
-    print(f"[unexpected] {type(exc).__name__}: {exc}")
-    return JSONResponse(status_code=500, content={"output": "Sorry, something went wrong. Please try again."})
+    log_error("unexpected", exc)
+    return JSONResponse(status_code=500, content={"output": "An unexpected error occurred. Please try again."})
 
 
 @app.get("/")
@@ -1093,3 +1191,4 @@ async def agent7(req: AgentRequest):
 @app.post("/autogen/agent9")
 async def agent9(req: AgentRequest):
     return await run_team(lambda: run_agent9(req.input), use_lock=_needs_model(req.input))
+
